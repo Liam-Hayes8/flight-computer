@@ -2,6 +2,41 @@
 
 Newest first. Every work session gets an entry: **did / broke / learned / next.**
 
+## 2026-12-01 — SD card fully initialised, barometer "death" was a solder joint
+
+**Did:** Finished the SD card SPI driver from the spec: CMD8 voltage check,
+ACMD41 init loop, CMD58 for block addressing, CMD9 CSD parse for capacity, then
+CMD17/CMD24 single-block read and write. Self test reads block 0 and checks the
+55 AA boot signature, then writes a pattern to the last block and reads it back.
+32 GB SDHC card: all steps pass, 0 of 512 bytes mismatched. Bus runs at 351 kHz
+for init and 2.8 MHz after. Also hardened bmp581.c: soft reset at init, config
+write verified by read-back, readings outside 300 to 1250 hPa rejected instead
+of being turned into a fake altitude.
+
+**Broke:** The barometer had been frozen at -2190.75 m since Thanksgiving. Chip
+ID read fine, config writes read back fine, soft reset and power cycle changed
+nothing, so I concluded the sensor die was dead and nearly ordered a new one.
+Reflowed the header first because the LED flickered when touched. Sensor came
+straight back. A high-resistance VIN or GND joint fed enough current for the
+LED and the I2C interface but not for the measurement core: STATUS core_rdy
+stayed 0 and the data registers never left their reset value. Also: ACMD41
+timed out at 1 s when polled back to back, then succeeded in 220 ms once I put
+10 ms between tries. The card was busy answering instead of initialising. And
+a wire into the empty row next to 5 V cost twenty minutes of "no card"
+(CMD0 = 0xFF).
+
+**Learned:** "Digital works, analog dead" on a sensor is a supply problem until
+proven otherwise, even with the power LED lit. Check the joints before blaming
+the silicon. Read the datasheet's status bits before asserting what they mean
+(I printed a crack_test flag that doesn't mean what I said). Give an SD card
+breathing room during ACMD41. And on a breadboard, "the row next to the right
+one" is the most common fault there is.
+
+**Next:** FatFs on top of sd_read_block / sd_write_block, log telemetry to CSV
+at 10 Hz with a sync every second, watch the overrun counter. Then the car test.
+
+---
+
 ## 2026-11-24 — Magnetometer moved to bypass mode, SD breakout wired
 
 **Did:** Soldered headers on the Adafruit microSD breakout, wired it to SPI1 (D13/D12/D11,
