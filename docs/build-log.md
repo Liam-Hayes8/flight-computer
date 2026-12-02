@@ -2,6 +2,39 @@
 
 Newest first. Every work session gets an entry: **did / broke / learned / next.**
 
+## 2026-12-02 — FatFs logging works; PA5 stolen a second time, caught by reading MODER
+
+**Did:** FATFS middleware (User-defined) wired to sd_read_block/sd_write_block
+through user_diskio.c. Card was already FAT32 from the factory so no format
+step needed, though f_mkfs is in place if it ever is. Firmware opens the next
+free LOGnnn.CSV at boot, writes one row per 10 Hz cycle, syncs every 2 s. Hold
+USER at reset and it prints the newest log over serial, so no card reader is
+needed. First real log: 746 rows, 665 intervals at 99 to 101 ms, the rest
+109 to 111 ms (one late tick per card flush), no gaps. Gyro integration now
+uses real elapsed ticks so a late tick is a longer step, not a lost sample.
+
+**Broke:** Rows failed from the loop but not from init, every time, with the
+card answering nothing (R1 = 0xFF). Interrupts, idle time, GPS ISR, FatFs
+state: all ruled out by experiment. Printed the hardware registers at the
+failure point: MODER for PA5 read 1 (GPIO output) instead of 2 (alternate
+function). The SPI clock pin had been reconfigured. Cause: CubeMX regenerated
+a BSP_LED_Init(LED2) call outside the USER CODE region when FATFS was added,
+because the Nucleo BSP "USER LED GREEN" box was still ticked. Same root cause
+as the Nov 24 LED bug; that time I deleted the calls, this time I turned off
+the source. Also: opening the .ioc had silently dropped SPI1 entirely
+(6,865 lines deleted), caught by git diff --stat before building.
+
+**Learned:** When software says the bus is dead and the hardware is unchanged,
+read the pin configuration registers before touching a wire. Fix generated
+code at the generator, not in the output. Run git diff --stat after every
+CubeMX generate.
+
+**Next:** Car test. Power bank, phone GPS logger, drive a loop, overlay the
+tracks and compare altitude. Then update README and the technical notes, and
+the resume gets SPI and "validated against GPS ground truth."
+
+---
+
 ## 2026-12-01 — SD card fully initialised, barometer "death" was a solder joint
 
 **Did:** Finished the SD card SPI driver from the spec: CMD8 voltage check,
