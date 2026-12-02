@@ -250,22 +250,9 @@ int main(void)
       if (n < 1000)
       {
         f_printf(&USERFile, "t_ms,roll,pitch,heading,baro_alt,gps_alt,fused_alt,lat,lon,fix,sats\n");
-        FRESULT s1 = f_sync(&USERFile);
-        /* One test row right here, so a write problem shows at boot, not silently in the loop. */
-        const char test[] = "0,0.00,0.00,0.0,0.00,0.0,0.00,0.000000,0.000000,0,0\n";
-        UINT tw = 0;
-        FRESULT s2 = f_write(&USERFile, test, sizeof test - 1, &tw);
-        FRESULT s3 = f_sync(&USERFile);
-        printf("Log     : %s (sync %d, test write %d wrote %u, sync %d, size %lu)\r\n",
-               name, s1, s2, tw, s3, (unsigned long)f_size(&USERFile));
-        /* Idle test: the loop's first write comes after ~2.5 s of SD silence.
-         * Does silence alone break it? */
-        HAL_Delay(3000);
-        FRESULT s4 = f_write(&USERFile, test, sizeof test - 1, &tw);
-        FRESULT s5 = f_sync(&USERFile);
-        printf("Log     : after 3 s idle: write %d wrote %u, sync %d, size %lu\r\n",
-               s4, tw, s5, (unsigned long)f_size(&USERFile));
-        log_ok = (s2 == FR_OK && s3 == FR_OK && s4 == FR_OK && s5 == FR_OK);
+        FRESULT fs = f_sync(&USERFile);
+        log_ok = (fs == FR_OK);
+        printf("Log     : %s%s\r\n", name, log_ok ? "" : " (header sync failed)");
       }
       else
         printf("Log     : could not create file\r\n");
@@ -293,6 +280,12 @@ int main(void)
   printf("100 Hz timer started\r\n");
   /* USER CODE END 2 */
 
+  /* Initialize leds */
+  BSP_LED_Init(LED2);
+
+  /* Initialize USER push-button, will be used to trigger an interrupt each time it's pressed.*/
+  BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
+
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
@@ -303,6 +296,16 @@ int main(void)
     /* USER CODE BEGIN 3 */
     if (!tick_flag) continue;
     tick_flag = 0;
+
+    /* Real elapsed time since the last serviced tick. Normally one tick
+     * (10 ms). After an overrun it is two or more, and the integrators use
+     * the true interval instead of silently losing a sample. */
+    static uint32_t last_serviced = 0;
+    uint32_t now_ticks = tick_count;
+    uint32_t n_ticks = now_ticks - last_serviced;
+    last_serviced = now_ticks;
+    if (n_ticks == 0 || n_ticks > 10) n_ticks = 1;   /* first pass or something silly */
+    const float dt = 0.01f * (float)n_ticks;
 
     /* ---- 100 Hz ---- */
     icm20948_data_t imu;
@@ -317,11 +320,11 @@ int main(void)
       float gx = imu.gx - gx_bias;
       float gy = imu.gy - gy_bias;
 
-      roll_gyro  += gx * 0.01f;   /* dt = 10 ms */
-      pitch_gyro += gy * 0.01f;
+      roll_gyro  += gx * dt;
+      pitch_gyro += gy * dt;
 
-      roll_cf  = 0.98f * (roll_cf  + gx * 0.01f) + 0.02f * roll_acc;
-      pitch_cf = 0.98f * (pitch_cf + gy * 0.01f) + 0.02f * pitch_acc;
+      roll_cf  = 0.98f * (roll_cf  + gx * dt) + 0.02f * roll_acc;
+      pitch_cf = 0.98f * (pitch_cf + gy * dt) + 0.02f * pitch_acc;
     }
 
     /* ---- 10 Hz: baro + telemetry ---- */
@@ -416,7 +419,7 @@ int main(void)
           printf("$LOG write failed: FRESULT %d, wrote %u of %d\r\n", wr, written, len);
           log_ok = false;                       /* stop trying */
         }
-        else if (++sync_div >= 10)
+        else if (++sync_div >= 20)             /* flush every 2 s */
         {
           sync_div = 0;
           FRESULT sr = f_sync(&USERFile);
