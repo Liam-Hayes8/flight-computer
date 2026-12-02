@@ -76,9 +76,6 @@ static float baro_offset = 0.0f;
 static bool  alt_init = false;
 static float gps_alt     = 0.0f;
 static bool  have_gps_fix = false;
-static float mx_min=9999, mx_max=-9999;
-static float my_min=9999, my_max=-9999;
-static float mz_min=9999, mz_max=-9999;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -181,7 +178,9 @@ int main(void)
   printf("BMP581  : %s\r\n", bmp581_init(&hi2c1)   ? "ok" : "FAILED");
   printf("ICM20948: %s\r\n", icm20948_init(&hi2c1) ? "ok" : "FAILED");
   printf("AK09916 : %s\r\n", icm20948_mag_init() ? "ok" : "FAILED");
-  printf("SD card : %s\r\n", sd_init(&hspi1) ? "ok" : "FAILED");
+  bool sd_ok = sd_init(&hspi1);
+  printf("SD card : %s\r\n", sd_ok ? "ok" : "FAILED");
+  if (sd_ok) sd_selftest();
   gps_init(&huart1);
   printf("GPS     : UART interrupt armed\r\n");
   printf("Calibrating gyro, hold still...\r\n");
