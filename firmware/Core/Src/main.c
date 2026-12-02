@@ -77,6 +77,12 @@ static float baro_offset = 0.0f;
 static bool  alt_init = false;
 static float gps_alt     = 0.0f;
 static bool  have_gps_fix = false;
+
+/* Latest values kept for the SD log line. */
+static float last_heading = 0.0f;
+static float last_lat = 0.0f, last_lon = 0.0f;
+static int   last_sats = 0;
+static bool  log_ok = false;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -182,7 +188,91 @@ int main(void)
   printf("AK09916 : %s\r\n", icm20948_mag_init() ? "ok" : "FAILED");
   bool sd_ok = sd_init(&hspi1);
   printf("SD card : %s\r\n", sd_ok ? "ok" : "FAILED");
-  if (sd_ok) sd_selftest();
+  if (sd_ok)
+  {
+    FRESULT fr = f_mount(&USERFatFS, USERPath, 1);
+    if (fr == FR_NO_FILESYSTEM)
+    {
+      /* Card has no FAT volume. Build one here (FAT32); takes ~30 s on 32 GB. */
+      static uint8_t work[4096];
+      printf("Log     : no filesystem, formatting FAT32...\r\n");
+      fr = f_mkfs(USERPath, FM_FAT32, 0, work, sizeof work);
+      printf("Log     : f_mkfs -> %d\r\n", fr);
+      if (fr == FR_OK) fr = f_mount(&USERFatFS, USERPath, 1);
+    }
+    if (fr == FR_OK)
+    {
+      /* Hold the blue USER button (PC13, active low) while pressing RESET to
+       * dump the newest log file over serial before normal startup. */
+      {
+        GPIO_InitTypeDef g = {0};
+        __HAL_RCC_GPIOC_CLK_ENABLE();
+        g.Pin = GPIO_PIN_13; g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_NOPULL;
+        HAL_GPIO_Init(GPIOC, &g);
+      }
+      if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+      {
+        char last[16] = "";
+        FILINFO fi;
+        for (int k = 0; k < 1000; k++)
+        {
+          char cand[16];
+          snprintf(cand, sizeof cand, "LOG%03d.CSV", k);
+          if (f_stat(cand, &fi) != FR_OK) break;
+          strcpy(last, cand);
+        }
+        if (last[0] && f_open(&USERFile, last, FA_READ) == FR_OK)
+        {
+          static char line[192];
+          unsigned long rows = 0;
+          printf("$DUMP BEGIN %s\r\n", last);
+          while (f_gets(line, sizeof line, &USERFile))
+          {
+            printf("%s", line);          /* lines already end in \n */
+            if (line[strlen(line) - 1] == '\n') printf("\r");
+            rows++;
+          }
+          f_close(&USERFile);
+          printf("$DUMP END %s rows=%lu\r\n", last, rows);
+        }
+        else
+          printf("$DUMP none\r\n");
+      }
+
+      /* Next free LOGnnn.CSV so every boot gets its own file. */
+      char name[16];
+      int n;
+      for (n = 0; n < 1000; n++)
+      {
+        snprintf(name, sizeof name, "LOG%03d.CSV", n);
+        if (f_open(&USERFile, name, FA_WRITE | FA_CREATE_NEW) == FR_OK) break;
+      }
+      if (n < 1000)
+      {
+        f_printf(&USERFile, "t_ms,roll,pitch,heading,baro_alt,gps_alt,fused_alt,lat,lon,fix,sats\n");
+        FRESULT s1 = f_sync(&USERFile);
+        /* One test row right here, so a write problem shows at boot, not silently in the loop. */
+        const char test[] = "0,0.00,0.00,0.0,0.00,0.0,0.00,0.000000,0.000000,0,0\n";
+        UINT tw = 0;
+        FRESULT s2 = f_write(&USERFile, test, sizeof test - 1, &tw);
+        FRESULT s3 = f_sync(&USERFile);
+        printf("Log     : %s (sync %d, test write %d wrote %u, sync %d, size %lu)\r\n",
+               name, s1, s2, tw, s3, (unsigned long)f_size(&USERFile));
+        /* Idle test: the loop's first write comes after ~2.5 s of SD silence.
+         * Does silence alone break it? */
+        HAL_Delay(3000);
+        FRESULT s4 = f_write(&USERFile, test, sizeof test - 1, &tw);
+        FRESULT s5 = f_sync(&USERFile);
+        printf("Log     : after 3 s idle: write %d wrote %u, sync %d, size %lu\r\n",
+               s4, tw, s5, (unsigned long)f_size(&USERFile));
+        log_ok = (s2 == FR_OK && s3 == FR_OK && s4 == FR_OK && s5 == FR_OK);
+      }
+      else
+        printf("Log     : could not create file\r\n");
+    }
+    else
+      printf("Log     : mount failed (FRESULT %d)\r\n", fr);
+  }
   gps_init(&huart1);
   printf("GPS     : UART interrupt armed\r\n");
   printf("Calibrating gyro, hold still...\r\n");
@@ -202,12 +292,6 @@ int main(void)
   HAL_TIM_Base_Start_IT(&htim2);
   printf("100 Hz timer started\r\n");
   /* USER CODE END 2 */
-
-  /* Initialize leds */
-  BSP_LED_Init(LED2);
-
-  /* Initialize USER push-button, will be used to trigger an interrupt each time it's pressed.*/
-  BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -260,6 +344,9 @@ int main(void)
           {
             gps_alt      = fix.altitude_m;
             have_gps_fix = true;
+            last_lat  = fix.latitude;
+            last_lon  = fix.longitude;
+            last_sats = fix.satellites;
             printf("$POS,%.6f,%.6f,%.1f,%d\r\n",
                    fix.latitude, fix.longitude, fix.altitude_m, fix.satellites);
           }
@@ -305,11 +392,41 @@ int main(void)
         if (heading >= 360) heading -= 360.0f;
 
         printf("$HDG,%.1f\r\n", heading);
+        last_heading = heading;
       }
       if (imu_ok)
         printf("$TLM,%.2f,%.2f,%.2f\r\n",
                roll_cf, pitch_cf,
                alt_init ? alt_fused : (baro_ok ? baro.altitude_m : 0.0f));
+
+      /* ---- SD log: one CSV row per 10 Hz cycle, flushed once a second ---- */
+      if (log_ok)
+      {
+        static uint8_t sync_div = 0;
+        char row[160];
+        int len = snprintf(row, sizeof row,
+                 "%lu,%.2f,%.2f,%.1f,%.2f,%.1f,%.2f,%.6f,%.6f,%d,%d\n",
+                 (unsigned long)HAL_GetTick(), roll_cf, pitch_cf, last_heading,
+                 baro_ok ? baro.altitude_m : 0.0f, gps_alt, alt_fused,
+                 last_lat, last_lon, have_gps_fix ? 1 : 0, last_sats);
+        UINT written = 0;
+        FRESULT wr = f_write(&USERFile, row, (UINT)len, &written);
+        if (wr != FR_OK || written != (UINT)len)
+        {
+          printf("$LOG write failed: FRESULT %d, wrote %u of %d\r\n", wr, written, len);
+          log_ok = false;                       /* stop trying */
+        }
+        else if (++sync_div >= 10)
+        {
+          sync_div = 0;
+          FRESULT sr = f_sync(&USERFile);
+          if (sr != FR_OK)
+          {
+            printf("$LOG sync failed: FRESULT %d\r\n", sr);
+            log_ok = false;
+          }
+        }
+      }
 
     }
 

@@ -31,10 +31,11 @@ static uint32_t n_blocks   = 0;
 static void cs_low(void)  { HAL_GPIO_WritePin(SD_CS_GPIO_Port, SD_CS_Pin, GPIO_PIN_RESET); }
 static void cs_high(void) { HAL_GPIO_WritePin(SD_CS_GPIO_Port, SD_CS_Pin, GPIO_PIN_SET); }
 
+static HAL_StatusTypeDef last_hal = HAL_OK;
 static uint8_t xfer(uint8_t tx)
 {
   uint8_t rx = 0xFF;
-  HAL_SPI_TransmitReceive(spi, &tx, &rx, 1, 100);
+  last_hal = HAL_SPI_TransmitReceive(spi, &tx, &rx, 1, 100);
   return rx;
 }
 
@@ -55,6 +56,21 @@ static void release(void)
 }
 
 /* Send a command with CS already low. Returns R1 (0xFF = no response). */
+/* Dump the bus state when something goes wrong. Printed once per event. */
+static void bus_dump(const char *why, uint8_t cmdno)
+{
+  uint8_t sample[6];
+  for (int i = 0; i < 6; i++) sample[i] = xfer(0xFF);
+  printf("SD bus @CMD%u %s: HAL=%d SPI state=%u err=0x%lX SR=0x%04lX CR1=0x%04lX | "
+         "CS(PB6)=%u MODER A5..7=%lu%lu%lu B6=%lu | MISO %02X %02X %02X %02X %02X %02X\r\n",
+         cmdno, why, (int)last_hal, (unsigned)spi->State, (unsigned long)spi->ErrorCode,
+         (unsigned long)spi->Instance->SR, (unsigned long)spi->Instance->CR1,
+         (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6),
+         (unsigned long)((GPIOA->MODER >> 10) & 3), (unsigned long)((GPIOA->MODER >> 12) & 3),
+         (unsigned long)((GPIOA->MODER >> 14) & 3), (unsigned long)((GPIOB->MODER >> 12) & 3),
+         sample[0], sample[1], sample[2], sample[3], sample[4], sample[5]);
+}
+
 static uint8_t send_cmd(uint8_t cmd, uint32_t arg)
 {
   /* CRC only matters for CMD0 and CMD8 in SPI mode; fixed values from the spec. */
@@ -62,7 +78,7 @@ static uint8_t send_cmd(uint8_t cmd, uint32_t arg)
   if (cmd == CMD0) crc = 0x95;
   if (cmd == CMD8) crc = 0x87;
 
-  if (!wait_ready(500)) return 0xFF;
+  if (!wait_ready(500)) { bus_dump("busy timeout", cmd); return 0xFF; }
 
   xfer(0x40 | cmd);
   xfer((uint8_t)(arg >> 24));
@@ -71,10 +87,17 @@ static uint8_t send_cmd(uint8_t cmd, uint32_t arg)
   xfer((uint8_t)(arg));
   xfer(crc);
 
+  uint8_t resp[8];
   for (int i = 0; i < 8; i++)
   {
-    uint8_t r = xfer(0xFF);
-    if (!(r & 0x80)) return r;
+    resp[i] = xfer(0xFF);
+    if (!(resp[i] & 0x80)) return resp[i];
+  }
+  if (cmd != CMD55 && cmd != ACMD41)          /* those retry; stay quiet */
+  {
+    printf("SD CMD%u: no response: %02X %02X %02X %02X %02X %02X %02X %02X\r\n", cmd,
+           resp[0], resp[1], resp[2], resp[3], resp[4], resp[5], resp[6], resp[7]);
+    bus_dump("no response", cmd);
   }
   return 0xFF;
 }
@@ -159,22 +182,19 @@ bool sd_init(SPI_HandleTypeDef *hspi)
 
   /* ACMD41: start initialisation, HCS bit set to say we accept high capacity.
    * Repeat until the card leaves idle (R1 == 0x00). Can take a few hundred ms. */
-   uint32_t t0 = HAL_GetTick();
-   int tries = 0;
-   do {
-     cmd(CMD55, 0);
-     release();
-     r1 = cmd(ACMD41, v2 ? 0x40000000 : 0);
-     release();
-     tries++;
-     if (HAL_GetTick() - t0 > 2000)
-     {
-       printf("SD ACMD41: timeout after %d tries, r1=0x%02X\r\n", tries, r1);
-       return false;
-     }
-     HAL_Delay(10);
-   } while (r1 != 0x00);
-   printf("SD ACMD41: ready after %d tries, %lu ms\r\n", tries, (unsigned long)(HAL_GetTick() - t0));
+  uint32_t t0 = HAL_GetTick();
+  do {
+    cmd(CMD55, 0);
+    release();
+    r1 = cmd(ACMD41, v2 ? 0x40000000 : 0);
+    release();
+    if (HAL_GetTick() - t0 > 1000)
+    {
+      printf("SD ACMD41: timeout, r1=0x%02X\r\n", r1);
+      return false;
+    }
+  } while (r1 != 0x00);
+  printf("SD ACMD41: ready after %lu ms\r\n", (unsigned long)(HAL_GetTick() - t0));
 
   /* CMD58: read OCR. Bit 30 (CCS) set means block addressing (SDHC/SDXC). */
   if (v2)
@@ -245,7 +265,25 @@ bool sd_write_block(uint32_t lba, const uint8_t *buf)
   if (n_blocks == 0) return false;
   uint32_t addr = block_addr ? lba : lba * 512;
 
-  if (cmd(CMD24, addr) != 0x00) { release(); return false; }
+  uint8_t r1 = cmd(CMD24, addr);
+  if (r1 != 0x00)
+  {
+    release();
+    printf("SD wr lba=%lu: CMD24 r1=0x%02X, re-initialising card...\r\n",
+           (unsigned long)lba, r1);
+    /* Diagnostic: did the card drop out of SPI mode (power dip), or is the
+     * bus itself dead right now? A successful re-init answers that. */
+    SPI_HandleTypeDef *h = spi;
+    if (!sd_init(h)) { printf("SD wr: re-init FAILED\r\n"); return false; }
+    r1 = cmd(CMD24, addr);
+    if (r1 != 0x00)
+    {
+      release();
+      printf("SD wr: CMD24 still r1=0x%02X after re-init\r\n", r1);
+      return false;
+    }
+    printf("SD wr: re-init ok, retrying write\r\n");
+  }
 
   xfer(0xFF);                       /* one byte gap before the token */
   xfer(TOKEN_START);
@@ -254,10 +292,17 @@ bool sd_write_block(uint32_t lba, const uint8_t *buf)
   xfer(0xFF);
 
   uint8_t resp = xfer(0xFF);        /* data response: xxx0sss1, sss = 010 accepted */
-  bool ok = ((resp & 0x1F) == DATA_ACCEPTED);
-  if (ok) ok = wait_ready(500);     /* card is busy while it programs the block */
+  bool accepted = ((resp & 0x1F) == DATA_ACCEPTED);
+  uint32_t t0 = HAL_GetTick();
+  bool ready = accepted ? wait_ready(500) : false;   /* card busy while programming */
+  uint32_t busy_ms = HAL_GetTick() - t0;
   release();
-  return ok;
+
+  if (!accepted || !ready)
+    printf("SD wr lba=%lu: resp=0x%02X %s, busy %lu ms%s\r\n", (unsigned long)lba, resp,
+           accepted ? "accepted" : "REJECTED", (unsigned long)busy_ms,
+           (accepted && !ready) ? " TIMEOUT" : "");
+  return accepted && ready;
 }
 
 /* ------------------------------------------------------------------ */
