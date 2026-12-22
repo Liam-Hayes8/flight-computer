@@ -396,6 +396,14 @@ int main(void)
                roll_cf, pitch_cf,
                alt_init ? alt_fused : (baro_ok ? baro.altitude_m : 0.0f));
 
+      //USER button while running: close the log so it is safe to unplug
+      if (log_ok && HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+      {
+        FRESULT cr = f_close(&USERFile);
+        log_ok = false;
+        printf("$LOG closed (FRESULT %d), safe to unplug\r\n", cr);
+      }
+
       /* ---- SD log: one CSV row per 10 Hz cycle, flushed once a second ---- */
       if (log_ok)
       {
