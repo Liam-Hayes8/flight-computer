@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 #include "bmp581.h"
 #include "icm20948.h"
 #include "gps.h"
@@ -60,9 +61,22 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-#define MAG_OFF_X  24.5f
-#define MAG_OFF_Y  -15.0f
-#define MAG_OFF_Z  59.0f
+//built-in magnetometer offsets (uT), fitted from the Dec 22 spin log. MAGCAL.TXT on the card overrides them
+#define MAG_OFF_X  35.9f
+#define MAG_OFF_Y  -47.6f
+#define MAG_OFF_Z  10.6f
+//gyro calibration: two half second averages in a row must agree this closely before the bias is accepted
+#define GYRO_STILL_DPS    0.4f
+#define ACC_STILL_G       0.02f
+#define GYRO_CAL_TRIES    20       //give up after 10 s and use the last result
+//attitude: how much of the accelerometer angle is blended in per 10 ms tick (0.001 = about 10 s)
+#define ATT_ACC_GAIN      0.001f
+//altitude: GPS only sets the barometer offset (cycles are 10 Hz)
+#define ALT_SKIP_CYCLES   300      //ignore the first 30 s of fixes
+#define ALT_AVG_CYCLES    300      //average the next 30 s
+#define ALT_LEVEL_MPS     0.3f     //"level" means the barometer is changing slower than this
+#define ALT_LEVEL_CYCLES  600      //follow GPS only after 60 s of level
+#define ALT_FOLLOW_GAIN   0.00033f //and then slowly, about a 5 min time constant
 static volatile uint8_t  tick_flag     = 0;
 static volatile uint32_t tick_count    = 0;
 static volatile uint32_t overrun_count = 0;
@@ -83,6 +97,10 @@ static float last_heading = 0.0f;
 static float last_lat = 0.0f, last_lon = 0.0f;
 static int   last_sats = 0;
 static bool  log_ok = false;
+//magnetometer calibration: offset (uT) and scale per axis. MAGCAL.TXT on the SD card overrides it
+static float mag_off[3] = { MAG_OFF_X, MAG_OFF_Y, MAG_OFF_Z };
+static float mag_scl[3] = { 1.0f, 1.0f, 1.0f };
+static float last_mag[3] = { 0.0f, 0.0f, 0.0f };   //raw reading, for the log
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -202,6 +220,36 @@ int main(void)
     }
     if (fr == FR_OK)
     {
+      //optional magnetometer calibration on the card, one line: offx offy offz sclx scly sclz
+      if (f_open(&USERFile, "MAGCAL.TXT", FA_READ) == FR_OK)
+      {
+        static char cal[96];
+        bool cal_ok = false;
+        if (f_gets(cal, sizeof cal, &USERFile))
+        {
+          float v[6];
+          char *p = cal;
+          int k;
+          for (k = 0; k < 6; k++)
+          {
+            char *end;
+            v[k] = strtof(p, &end);
+            if (end == p) break;
+            p = end;
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+          }
+          if (k == 6 && v[3] > 0.2f && v[4] > 0.2f && v[5] > 0.2f)
+          {
+            for (k = 0; k < 3; k++) { mag_off[k] = v[k]; mag_scl[k] = v[k + 3]; }
+            cal_ok = true;
+          }
+        }
+        f_close(&USERFile);
+        printf("Mag cal : MAGCAL.TXT %s\r\n", cal_ok ? "loaded" : "unreadable, using built-in");
+      }
+      else
+        printf("Mag cal : built-in (no MAGCAL.TXT on card)\r\n");
+
       /* Hold the blue USER button (PC13, active low) while pressing RESET to
        * dump the newest log file over serial before normal startup. */
       {
@@ -249,7 +297,8 @@ int main(void)
       }
       if (n < 1000)
       {
-        f_printf(&USERFile, "t_ms,roll,pitch,heading,baro_alt,gps_alt,fused_alt,lat,lon,fix,sats\n");
+        f_printf(&USERFile, "t_ms,roll,pitch,heading,baro_alt,gps_alt,fused_alt,lat,lon,fix,sats,"
+                            "ax,ay,az,gx,gy,gz,mx,my,mz\n");
         FRESULT fs = f_sync(&USERFile);
         log_ok = (fs == FR_OK);
         printf("Log     : %s%s\r\n", name, log_ok ? "" : " (header sync failed)");
@@ -260,21 +309,61 @@ int main(void)
     else
       printf("Log     : mount failed (FRESULT %d)\r\n", fr);
   }
+  printf("Mag cal : offset %.1f %.1f %.1f  scale %.3f %.3f %.3f\r\n",
+         mag_off[0], mag_off[1], mag_off[2], mag_scl[0], mag_scl[1], mag_scl[2]);
   gps_init(&huart1);
   printf("GPS     : UART interrupt armed\r\n");
   printf("Calibrating gyro, hold still...\r\n");
   {
-    float sx = 0.0f, sy = 0.0f;
-    int n = 0;
-    for (int i = 0; i < 200; i++)
+    //average the gyro and accel over half second windows and accept the result only when two windows
+    //in a row agree, so a bump while plugging in cannot set a bad bias
+    float pg[3] = { 0.0f, 0.0f, 0.0f }, pa[3] = { 0.0f, 0.0f, 0.0f };   //previous window
+    float bg[3] = { 0.0f, 0.0f, 0.0f }, ba[3] = { 0.0f, 0.0f, 0.0f };   //best estimate so far
+    bool have_prev = false, have_any = false, still = false;
+    int tries = 0;
+    while (!still && tries < GYRO_CAL_TRIES)
     {
-      icm20948_data_t s;
-      if (icm20948_read(&s)) { sx += s.gx; sy += s.gy; n++; }
-      HAL_Delay(5);
+      float sg[3] = { 0.0f, 0.0f, 0.0f }, sa[3] = { 0.0f, 0.0f, 0.0f };
+      int n = 0;
+      for (int i = 0; i < 100; i++)
+      {
+        icm20948_data_t s;
+        if (icm20948_read(&s))
+        {
+          sg[0] += s.gx; sg[1] += s.gy; sg[2] += s.gz;
+          sa[0] += s.ax; sa[1] += s.ay; sa[2] += s.az;
+          n++;
+        }
+        HAL_Delay(5);
+      }
+      tries++;
+      if (n < 50) { have_prev = false; continue; }   //sensor not answering, this window does not count
+      for (int k = 0; k < 3; k++) { sg[k] /= n; sa[k] /= n; }
+      if (have_prev)
+      {
+        still = true;
+        for (int k = 0; k < 3; k++)
+        {
+          if (fabsf(sg[k] - pg[k]) > GYRO_STILL_DPS || fabsf(sa[k] - pa[k]) > ACC_STILL_G) still = false;
+          bg[k] = 0.5f * (sg[k] + pg[k]); ba[k] = 0.5f * (sa[k] + pa[k]);
+        }
+      }
+      else
+      {
+        for (int k = 0; k < 3; k++) { bg[k] = sg[k]; ba[k] = sa[k]; }
+      }
+      for (int k = 0; k < 3; k++) { pg[k] = sg[k]; pa[k] = sa[k]; }
+      have_prev = true; have_any = true;
     }
-    if (n > 0) { gx_bias = sx / n; gy_bias = sy / n; }
-    printf("Gyro bias: x %.3f  y %.3f dps (%d samples)\r\n",
-           gx_bias, gy_bias, n);
+    if (have_any)
+    {
+      gx_bias = bg[0]; gy_bias = bg[1];
+      //start the attitude at the tilt measured while still, so the slow filter does not have to find it
+      roll_cf  = atan2f(ba[1], ba[2]) * 57.2957795f;
+      pitch_cf = atan2f(-ba[0], sqrtf(ba[1] * ba[1] + ba[2] * ba[2])) * 57.2957795f;
+    }
+    printf("Gyro bias: x %.3f  y %.3f dps (%s after %d windows)\r\n",
+           gx_bias, gy_bias, still ? "still" : "NOT still, bias may be off", tries);
   }
   HAL_TIM_Base_Start_IT(&htim2);
   printf("100 Hz timer started\r\n");
@@ -317,8 +406,12 @@ int main(void)
       roll_gyro  += gx * dt;
       pitch_gyro += gy * dt;
 
-      roll_cf  = 0.98f * (roll_cf  + gx * dt) + 0.02f * roll_acc;
-      pitch_cf = 0.98f * (pitch_cf + gy * dt) + 0.02f * pitch_acc;
+      //the accelerometer only shows "down" when the board is not accelerating, so blend it in
+      //slowly, and not at all when the total is far from 1 g
+      float a_mag = sqrtf(imu.ax * imu.ax + imu.ay * imu.ay + imu.az * imu.az);
+      float k_acc = (a_mag > 0.85f && a_mag < 1.15f) ? ATT_ACC_GAIN * (float)n_ticks : 0.0f;
+      roll_cf  = (1.0f - k_acc) * (roll_cf  + gx * dt) + k_acc * roll_acc;
+      pitch_cf = (1.0f - k_acc) * (pitch_cf + gy * dt) + k_acc * pitch_acc;
     }
 
     /* ---- 10 Hz: baro + telemetry ---- */
@@ -358,30 +451,52 @@ int main(void)
       /* Barometer supplies fast, precise motion. */
       if (baro_ok)
       {
-        if (!alt_init && have_gps_fix)
+        //GPS altitude is poor for the first seconds after a fix and it lags on a climb, so it only
+        //sets the barometer offset: skip the first fixes, average the next ones, then follow very
+        //slowly and only after the barometer has been level for a while
+        static float baro_prev = 0.0f, vz = 0.0f, off_sum = 0.0f;
+        static uint16_t fix_cycles = 0, avg_n = 0, level_cycles = 0;
+        static bool baro_seen = false;
+
+        if (baro_seen) vz += 0.05f * ((baro.altitude_m - baro_prev) * 10.0f - vz);
+        baro_prev = baro.altitude_m;
+        baro_seen = true;
+        if (fabsf(vz) < ALT_LEVEL_MPS) { if (level_cycles < 60000) level_cycles++; }
+        else level_cycles = 0;
+
+        if (have_gps_fix)
         {
-          baro_offset = gps_alt - baro.altitude_m;   /* one-time alignment */
-          alt_init = true;
+          float d = gps_alt - baro.altitude_m;
+          if (fix_cycles < 60000) fix_cycles++;
+          if (!alt_init)
+          {
+            if (fix_cycles > ALT_SKIP_CYCLES)
+            {
+              off_sum += d;
+              if (++avg_n >= ALT_AVG_CYCLES) { baro_offset = off_sum / (float)avg_n; alt_init = true; }
+            }
+          }
+          else if (level_cycles >= ALT_LEVEL_CYCLES)
+            baro_offset += ALT_FOLLOW_GAIN * (d - baro_offset);
         }
         alt_fused = baro.altitude_m + baro_offset;
-
-        /* GPS slowly corrects the offset: ~100 s time constant, so
-         * weather drift is tracked but GPS noise is rejected. */
-        if (alt_init && have_gps_fix)
-          baro_offset += 0.001f * (gps_alt - alt_fused);
       }
       icm20948_mag_t mag;
       if (icm20948_mag_read(&mag))
       {
-        float mxc = mag.mx - MAG_OFF_X;
-        float myc = mag.my - MAG_OFF_Y;
-        float mzc = mag.mz - MAG_OFF_Z;
+        last_mag[0] = mag.mx; last_mag[1] = mag.my; last_mag[2] = mag.mz;
+        float mxc = (mag.mx - mag_off[0]) * mag_scl[0];
+        float myc = (mag.my - mag_off[1]) * mag_scl[1];
+        float mzc = (mag.mz - mag_off[2]) * mag_scl[2];
 
         float r = roll_cf  * 0.01745329f;
         float p = pitch_cf * 0.01745329f;
 
-        float xh = mxc * cosf(p) + mzc * sinf(p);
-        float yh = mxc * sinf(r) * sinf(p) + myc * cosf(r) - mzc * sinf(r) * cosf(p);
+        //tilt compensation: undo roll, then pitch. The magnetometer axes are x forward, y right, z down
+        //and pitch_cf is positive nose down, which is why the pitch term is subtracted
+        float zr = myc * sinf(r) + mzc * cosf(r);
+        float xh = mxc * cosf(p) - zr * sinf(p);
+        float yh = myc * cosf(r) - mzc * sinf(r);
 
         float heading = atan2f(-yh, xh) * 57.2957795f;
         heading += 11.5f;
@@ -408,12 +523,19 @@ int main(void)
       if (log_ok)
       {
         static uint8_t sync_div = 0;
-        char row[160];
+        char row[256];
+        icm20948_data_t li = {0};
+        if (imu_ok) li = imu;
+        //raw accel (g), gyro (deg/s, bias not removed) and magnetometer (uT) go at the end of the row
         int len = snprintf(row, sizeof row,
-                 "%lu,%.2f,%.2f,%.1f,%.2f,%.1f,%.2f,%.6f,%.6f,%d,%d\n",
+                 "%lu,%.2f,%.2f,%.1f,%.2f,%.1f,%.2f,%.6f,%.6f,%d,%d,"
+                 "%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f\n",
                  (unsigned long)HAL_GetTick(), roll_cf, pitch_cf, last_heading,
                  baro_ok ? baro.altitude_m : 0.0f, gps_alt, alt_fused,
-                 last_lat, last_lon, have_gps_fix ? 1 : 0, last_sats);
+                 last_lat, last_lon, have_gps_fix ? 1 : 0, last_sats,
+                 li.ax, li.ay, li.az, li.gx, li.gy, li.gz,
+                 last_mag[0], last_mag[1], last_mag[2]);
+        if (len >= (int)sizeof row) len = (int)sizeof row - 1;
         UINT written = 0;
         FRESULT wr = f_write(&USERFile, row, (UINT)len, &written);
         if (wr != FR_OK || written != (UINT)len)
