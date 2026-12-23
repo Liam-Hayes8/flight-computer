@@ -86,6 +86,8 @@ static float roll_cf  = 0.0f;
 static float pitch_cf = 0.0f;
 static float gx_bias = 0.0f;
 static float gy_bias = 0.0f;
+static float gz_bias = 0.0f;
+static float up_b[3] = { 0.0f, 0.0f, 1.0f };   //direction of "up" in the board's own axes
 static float alt_fused = 0.0f;
 static float baro_offset = 0.0f;
 static bool  alt_init = false;
@@ -357,13 +359,15 @@ int main(void)
     }
     if (have_any)
     {
-      gx_bias = bg[0]; gy_bias = bg[1];
+      gx_bias = bg[0]; gy_bias = bg[1]; gz_bias = bg[2];
       //start the attitude at the tilt measured while still, so the slow filter does not have to find it
-      roll_cf  = atan2f(ba[1], ba[2]) * 57.2957795f;
-      pitch_cf = atan2f(-ba[0], sqrtf(ba[1] * ba[1] + ba[2] * ba[2])) * 57.2957795f;
+      float an = sqrtf(ba[0] * ba[0] + ba[1] * ba[1] + ba[2] * ba[2]);
+      if (an > 0.5f) { up_b[0] = ba[0] / an; up_b[1] = ba[1] / an; up_b[2] = ba[2] / an; }
+      roll_cf  = atan2f(up_b[1], up_b[2]) * 57.2957795f;
+      pitch_cf = atan2f(-up_b[0], sqrtf(up_b[1] * up_b[1] + up_b[2] * up_b[2])) * 57.2957795f;
     }
-    printf("Gyro bias: x %.3f  y %.3f dps (%s after %d windows)\r\n",
-           gx_bias, gy_bias, still ? "still" : "NOT still, bias may be off", tries);
+    printf("Gyro bias: x %.3f  y %.3f  z %.3f dps (%s after %d windows)\r\n",
+           gx_bias, gy_bias, gz_bias, still ? "still" : "NOT still, bias may be off", tries);
   }
   HAL_TIM_Base_Start_IT(&htim2);
   printf("100 Hz timer started\r\n");
@@ -393,25 +397,39 @@ int main(void)
     /* ---- 100 Hz ---- */
     icm20948_data_t imu;
     bool imu_ok = icm20948_read(&imu);
-    float roll_acc = 0.0f, pitch_acc = 0.0f;
     if (imu_ok)
     {
-      roll_acc  = atan2f(imu.ay, imu.az) * 57.2957795f;
-      pitch_acc = atan2f(-imu.ax, sqrtf(imu.ay * imu.ay + imu.az * imu.az))
-                  * 57.2957795f;
-
       float gx = imu.gx - gx_bias;
       float gy = imu.gy - gy_bias;
+      float gz = imu.gz - gz_bias;
 
       roll_gyro  += gx * dt;
       pitch_gyro += gy * dt;
 
-      //the accelerometer only shows "down" when the board is not accelerating, so blend it in
+      //attitude is kept as the direction of "up" in the board's own axes. Turning the board about any of
+      //its three axes swings that direction, so all three gyro rates go in. With only gx and gy, a yaw
+      //turn leaks into roll and pitch whenever the board is not level
+      float wx = gx * 0.01745329f, wy = gy * 0.01745329f, wz = gz * 0.01745329f;
+      float ux = up_b[0] + (up_b[1] * wz - up_b[2] * wy) * dt;
+      float uy = up_b[1] + (up_b[2] * wx - up_b[0] * wz) * dt;
+      float uz = up_b[2] + (up_b[0] * wy - up_b[1] * wx) * dt;
+
+      //the accelerometer only shows "up" when the board is not accelerating, so blend it in
       //slowly, and not at all when the total is far from 1 g
       float a_mag = sqrtf(imu.ax * imu.ax + imu.ay * imu.ay + imu.az * imu.az);
       float k_acc = (a_mag > 0.85f && a_mag < 1.15f) ? ATT_ACC_GAIN * (float)n_ticks : 0.0f;
-      roll_cf  = (1.0f - k_acc) * (roll_cf  + gx * dt) + k_acc * roll_acc;
-      pitch_cf = (1.0f - k_acc) * (pitch_cf + gy * dt) + k_acc * pitch_acc;
+      if (k_acc > 0.0f)
+      {
+        ux += k_acc * (imu.ax / a_mag - ux);
+        uy += k_acc * (imu.ay / a_mag - uy);
+        uz += k_acc * (imu.az / a_mag - uz);
+      }
+
+      float un = sqrtf(ux * ux + uy * uy + uz * uz);
+      if (un > 0.5f) { up_b[0] = ux / un; up_b[1] = uy / un; up_b[2] = uz / un; }
+
+      roll_cf  = atan2f(up_b[1], up_b[2]) * 57.2957795f;
+      pitch_cf = atan2f(-up_b[0], sqrtf(up_b[1] * up_b[1] + up_b[2] * up_b[2])) * 57.2957795f;
     }
 
     /* ---- 10 Hz: baro + telemetry ---- */
